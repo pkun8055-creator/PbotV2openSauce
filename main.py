@@ -526,7 +526,7 @@ def make_action_embed(
 @tree.command(name="set_webhook", description="【管理者専用】コマンドログ用WebhookのURLを登録")
 @app_commands.describe(url="DiscordのWebhook URL")
 async def set_webhook(interaction: discord.Interaction, url: str):
-    if not interaction.guild_permissions.manage_guild:
+    if not interaction.permissions.manage_guild:
         await interaction.response.send_message("❌ サーバー管理者のみ設定できます", ephemeral=True)
         return
     if not url.startswith("https://discord.com/api/webhooks/"):
@@ -541,7 +541,7 @@ async def set_webhook(interaction: discord.Interaction, url: str):
 
 @tree.command(name="remove_webhook", description="【管理者専用】Webhookログを解除します")
 async def remove_webhook(interaction: discord.Interaction):
-    if not interaction.guild_permissions.manage_guild:
+    if not interaction.permissions.manage_guild:
         await interaction.response.send_message("❌ サーバー管理者のみ設定できます", ephemeral=True)
         return
     cursor.execute("DELETE FROM webhook_log WHERE guild_id=?", (interaction.guild.id,))
@@ -1134,6 +1134,9 @@ async def on_ready():
     if not vc_xp_loop.is_running():
         vc_xp_loop.start()
 
+    # 再起動前に入っていたVCへ戻る
+    asyncio.create_task(vc_rejoin())
+
 # =====================
 # PIN常駐（修正版）
 # =====================
@@ -1211,6 +1214,189 @@ async def pin_loop():
 # =====================
 # on_message
 # =====================
+# =====================
+# 語尾（Webhook変換）
+# =====================
+cursor.execute("""CREATE TABLE IF NOT EXISTS gobi(
+    guild_id INTEGER, user_id INTEGER, suffix TEXT, locked INTEGER DEFAULT 0,
+    PRIMARY KEY(guild_id, user_id))""")
+cursor.execute("CREATE TABLE IF NOT EXISTS gobi_sent(message_id INTEGER PRIMARY KEY, user_id INTEGER)")
+conn.commit()
+
+GOBI_TAIL = re.compile(r"[。．、,.！!？?…‥～〜♪\s]*$")
+GOBI_URLS = re.compile(r"(\s*(?:https?://\S+\s*)+)$")
+GOBI_EMOJI_ONLY = re.compile(r"^(?:<a?:\w+:\d+>|\s)+$")
+gobi_deleted: set[int] = set()  # 監査ログに出さない削除
+
+
+def gobi_add_suffix(text: str, suffix: str) -> str:
+    result, in_code = [], False
+    for line in text.split("\n"):
+        fences = line.count("```")
+        if in_code or fences:
+            in_code ^= fences % 2 == 1
+            result.append(line)
+            continue
+        urls = GOBI_URLS.search(line)
+        body, url_part = (line[:urls.start()], urls.group(1)) if urls else (line, "")
+        if not body.strip() or body.startswith(">") or GOBI_EMOJI_ONLY.match(body):
+            result.append(line)
+            continue
+        tail = GOBI_TAIL.search(body).group()
+        core = body[:len(body) - len(tail)]
+        if core and not core.endswith(suffix):
+            body = core + suffix + tail
+        result.append(body + url_part)
+    return "\n".join(result)
+
+
+async def gobi_get_webhook(channel) -> discord.Webhook:
+    hooks = await channel.webhooks()
+    hook = next((h for h in hooks if h.name == "gobi-bot" and h.user == bot.user and h.token), None)
+    return hook or await channel.create_webhook(name="gobi-bot")
+
+
+async def gobi_convert(message: discord.Message):
+    if message.webhook_id or message.type not in (discord.MessageType.default, discord.MessageType.reply):
+        return
+    if not message.content or message.content.startswith("!"):
+        return
+    if message.stickers or message.flags.voice or getattr(message, "poll", None):
+        return
+    cursor.execute("SELECT suffix FROM gobi WHERE guild_id=? AND user_id=?",
+                   (message.guild.id, message.author.id))
+    row = cursor.fetchone()
+    if not row:
+        return
+    # ひろゆきAIのチャンネルは返信先が消えると困るので対象外
+    cursor.execute("SELECT 1 FROM hiroyuki_channels WHERE guild_id=? AND channel_id=?",
+                   (message.guild.id, message.channel.id))
+    if cursor.fetchone():
+        return
+
+    content = gobi_add_suffix(message.content, row["suffix"])
+    if content == message.content:
+        return
+    ref = message.reference
+    if ref and ref.message_id:
+        target = ref.resolved
+        who = f" {target.author.display_name}" if isinstance(target, discord.Message) else ""
+        content = f"-# ↪ [返信先]({ref.jump_url}){who}\n{content}"
+    if len(content) > 2000 or any(a.size > message.guild.filesize_limit for a in message.attachments):
+        return
+
+    channel, extra = message.channel, {}
+    if isinstance(channel, discord.Thread):
+        extra["thread"] = channel
+        channel = channel.parent
+    name = re.sub(r"(?i)(disc)(ord)|(cly)(de)",
+                  lambda m: "\u200b".join(g for g in m.groups() if g),
+                  message.author.display_name)[:80]
+    can_everyone = message.channel.permissions_for(message.author).mention_everyone
+
+    try:
+        webhook = await gobi_get_webhook(channel)
+        sent = await webhook.send(
+            content=content,
+            username=name,
+            avatar_url=message.author.display_avatar.url,
+            files=[await a.to_file(spoiler=a.is_spoiler()) for a in message.attachments],
+            allowed_mentions=discord.AllowedMentions(users=True, everyone=can_everyone, roles=can_everyone),
+            wait=True,
+            **extra)
+        cursor.execute("INSERT INTO gobi_sent VALUES(?,?)", (sent.id, message.author.id))
+        conn.commit()
+        gobi_deleted.add(message.id)
+        await message.delete()
+    except (discord.HTTPException, AttributeError) as e:
+        gobi_deleted.discard(message.id)
+        print(f"[語尾] 変換失敗: {e}")
+
+
+# ❌リアクションで自分の語尾メッセージを削除
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    if str(payload.emoji) != "❌" or not payload.member or payload.member.bot:
+        return
+    cursor.execute("SELECT user_id FROM gobi_sent WHERE message_id=?", (payload.message_id,))
+    row = cursor.fetchone()
+    if not row or row["user_id"] != payload.user_id:
+        return
+    try:
+        channel = bot.get_channel(payload.channel_id)
+        await channel.get_partial_message(payload.message_id).delete()
+    except (discord.HTTPException, AttributeError) as e:
+        print(f"[語尾] 削除失敗: {e}")
+
+
+gobi_group = app_commands.Group(name="gobi", description="語尾の設定", guild_only=True)
+tree.add_command(gobi_group)
+
+
+def gobi_save(guild_id: int, user_id: int, suffix: str, locked: bool):
+    cursor.execute("INSERT OR REPLACE INTO gobi VALUES(?,?,?,?)", (guild_id, user_id, suffix, int(locked)))
+    conn.commit()
+
+
+def gobi_remove(guild_id: int, user_id: int):
+    cursor.execute("DELETE FROM gobi WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+    conn.commit()
+
+
+def gobi_is_locked(i: discord.Interaction) -> bool:
+    cursor.execute("SELECT locked FROM gobi WHERE guild_id=? AND user_id=?", (i.guild_id, i.user.id))
+    row = cursor.fetchone()
+    return bool(row and row["locked"]) and not i.permissions.manage_guild
+
+
+async def gobi_reply(i: discord.Interaction, text: str):
+    await i.response.send_message(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+def gobi_is_bad(suffix: str) -> bool:
+    return "@" in suffix or "\n" in suffix or "```" in suffix
+
+
+@gobi_group.command(name="set", description="自分の語尾を設定・変更する")
+@app_commands.describe(suffix="語尾（例: にゃ）")
+async def gobi_set(i: discord.Interaction, suffix: app_commands.Range[str, 1, 20]):
+    if gobi_is_locked(i):
+        return await gobi_reply(i, "管理者が固定した語尾は変更できません。")
+    if gobi_is_bad(suffix):
+        return await gobi_reply(i, "その語尾は使えません。")
+    gobi_save(i.guild_id, i.user.id, suffix, False)
+    await gobi_reply(i, f"語尾を「{suffix}」にしました。")
+
+
+@gobi_group.command(name="off", description="自分の語尾を解除する")
+async def gobi_off(i: discord.Interaction):
+    if gobi_is_locked(i):
+        return await gobi_reply(i, "管理者が固定した語尾は解除できません。")
+    gobi_remove(i.guild_id, i.user.id)
+    await gobi_reply(i, "語尾を解除しました。")
+
+
+@gobi_group.command(name="force", description="【管理者】他の人の語尾を固定する（空欄で解除）")
+async def gobi_force(i: discord.Interaction, member: discord.Member,
+                     suffix: app_commands.Range[str, 1, 20] | None = None):
+    if not i.permissions.manage_guild:
+        return await gobi_reply(i, "サーバー管理の権限が必要です。")
+    if suffix is None:
+        gobi_remove(i.guild_id, member.id)
+        return await gobi_reply(i, f"{member.mention} の語尾を解除しました。")
+    if gobi_is_bad(suffix):
+        return await gobi_reply(i, "その語尾は使えません。")
+    gobi_save(i.guild_id, member.id, suffix, True)
+    await gobi_reply(i, f"{member.mention} の語尾を「{suffix}」に固定しました。")
+
+
+@gobi_group.command(name="list", description="語尾を設定している人の一覧")
+async def gobi_list(i: discord.Interaction):
+    cursor.execute("SELECT user_id, suffix, locked FROM gobi WHERE guild_id=?", (i.guild_id,))
+    text = "\n".join(f"<@{r['user_id']}>: {r['suffix']}{' 🔒' if r['locked'] else ''}" for r in cursor.fetchall())
+    await gobi_reply(i, text[:2000] or "まだ誰も設定していません。")
+
+
 @bot.event
 async def on_message(message):
     # =====================
@@ -1365,6 +1551,10 @@ async def on_message(message):
         if hrow and message.channel.id == hrow[0]:
             asyncio.create_task(hiroyuki_respond(message))
 
+    # 語尾変換
+    if message.guild:
+        await gobi_convert(message)
+
     # XP付与
     if message.guild:
         await add_xp(message.author, message.guild, random.randint(5, 15))
@@ -1448,6 +1638,9 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 
 @bot.event
 async def on_message_delete(message: discord.Message):
+    if message.id in gobi_deleted:
+        gobi_deleted.discard(message.id)
+        return
     if message.author.bot or not message.guild:
         return
     s = get_guild_settings(message.guild.id)
@@ -2878,6 +3071,42 @@ async def translate_menu(interaction: discord.Interaction, message: discord.Mess
     await interaction.followup.send(embed=embed)
 
 # =====================
+# VC再入室（入室先をDBに保存）
+# =====================
+cursor.execute("CREATE TABLE IF NOT EXISTS vc_channels (guild_id INTEGER PRIMARY KEY, channel_id INTEGER)")
+conn.commit()
+
+def vc_save(guild_id: int, channel_id: int):
+    cursor.execute("INSERT OR REPLACE INTO vc_channels VALUES (?, ?)", (guild_id, channel_id))
+    conn.commit()
+
+def vc_forget(guild_id: int):
+    cursor.execute("DELETE FROM vc_channels WHERE guild_id=?", (guild_id,))
+    conn.commit()
+
+async def vc_rejoin():
+    cursor.execute("SELECT guild_id, channel_id FROM vc_channels")
+    for guild_id, channel_id in cursor.fetchall():
+        guild = bot.get_guild(guild_id)
+        channel = guild.get_channel(channel_id) if guild else None
+        if channel is None or guild.voice_client:
+            continue
+        try:
+            await channel.connect(timeout=30.0, reconnect=True)
+            print(f"[VC] 再入室: {guild.name} / {channel.name}")
+        except Exception as e:
+            print(f"[VC] 再入室失敗: {guild.name} / {e!r}")
+
+# 別のVCに移動させられた場合は保存先を更新
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if member.id != bot.user.id or after.channel is None or before.channel == after.channel:
+        return
+    cursor.execute("SELECT 1 FROM vc_channels WHERE guild_id=?", (member.guild.id,))
+    if cursor.fetchone():
+        vc_save(member.guild.id, after.channel.id)
+
+# =====================
 # botをVCに入室させるコマンド
 # =====================
 @tree.command(name="vcjoin", description="BOTをVCに入室させます")
@@ -2901,6 +3130,7 @@ async def vcjoin(interaction: discord.Interaction, channel: discord.VoiceChannel
         else:
             await channel.connect()
 
+        vc_save(interaction.guild.id, channel.id)
         await interaction.followup.send(
             f"<:check:1553534601962594355> BOTを {channel.name} に入室させました"
         )
@@ -2915,6 +3145,7 @@ async def vcjoin(interaction: discord.Interaction, channel: discord.VoiceChannel
 # =====================
 @tree.command(name="vcleave",description="BOTをVCから退出させます")
 async def vcleave(interaction: discord.Interaction):
+    vc_forget(interaction.guild.id)
     if interaction.guild.voice_client is None:
         await interaction.response.send_message("❌ BOTはVCに入室していません")
         return

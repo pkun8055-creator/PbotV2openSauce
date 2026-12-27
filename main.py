@@ -29,10 +29,14 @@ try:
 except Exception:
     JST = datetime.timezone(datetime.timedelta(hours=9))
 
+
 # =====================
 # DB接続
 # =====================
-conn = sqlite3.connect("bot.db")
+BASE_DIR = Path(__file__).resolve().parent
+conn = sqlite3.connect(str(BASE_DIR / "bot.db"), timeout=10.0)
+conn.row_factory = sqlite3.Row
+conn.execute("PRAGMA journal_mode=WAL;")
 cursor = conn.cursor()
 
 # =====================
@@ -131,12 +135,14 @@ CREATE TABLE IF NOT EXISTS guild_settings (
     audit_channel      INTEGER,
     audit_edit         INTEGER DEFAULT 1,
     audit_delete       INTEGER DEFAULT 1,
-    audit_timeout      INTEGER DEFAULT 1,
-    audit_kick         INTEGER DEFAULT 1,
-    audit_ban          INTEGER DEFAULT 1,
     verify_enabled     INTEGER DEFAULT 0,
     verify_role        INTEGER,
     verify_log_channel INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS user_greeting (
+    user_id INTEGER PRIMARY KEY,
+    enabled INTEGER DEFAULT 1
 );
 """)
 
@@ -152,6 +158,7 @@ except:
 
 conn.commit()
 
+TOKEN = os.environ.get("DASH_DISCORD_TOKEN")
 # =====================
 # guild_settings ヘルパー
 # =====================
@@ -171,7 +178,6 @@ def get_guild_settings(guild_id: int) -> dict:
         "report_channel": None,
         "audit_enabled": 0,     "audit_channel": None,
         "audit_edit": 1,        "audit_delete": 1,
-        "audit_timeout": 1,     "audit_kick": 1,    "audit_ban": 1,
         "verify_enabled": 0,    "verify_role": None, "verify_log_channel": None,
     }
     if row:
@@ -191,6 +197,12 @@ def upsert_guild_settings(guild_id: int, **kwargs):
         list(existing.values())
     )
     conn.commit()
+
+def is_user_greeting_enabled(user_id: int) -> bool:
+    """ユーザー個別の挨拶設定（未設定=ON）"""
+    cursor.execute("SELECT enabled FROM user_greeting WHERE user_id=?", (user_id,))
+    row = cursor.fetchone()
+    return True if row is None else bool(row[0])
 
 HIVE_API = "https://api.playhive.com/v0"
 PATH_ALL = "/game/all/all/{name}"
@@ -359,7 +371,8 @@ count_settings = load_json("count_settings.json")
 # =====================
 # Greeting 設定
 # =====================
-GREETING_FILE = "greeting_settings.json"
+GREETING_FILE = str(BASE_DIR / "greeting_settings.json")
+
 
 def load_greeting_settings():
     if not os.path.exists(GREETING_FILE):
@@ -1268,7 +1281,7 @@ async def on_message(message):
     if is_ozeu(content) and not is_staff:
         s = get_guild_settings(message.guild.id) if message.guild else {"raid_enabled": 1, "raid_excluded_roles": "[]"}
         if s.get("raid_enabled", 1):
-            excluded = _json.loads(s.get("raid_excluded_roles") or "[]")
+            excluded = json.loads(s.get("raid_excluded_roles") or "[]")
             role_ids = [str(r.id) for r in message.author.roles]
             if not any(rid in excluded for rid in role_ids):
                 await message.delete()
@@ -1278,20 +1291,22 @@ async def on_message(message):
                 )
                 return
 
-    # =====================
-    # 挨拶反応（インデントバグ修正）
+# =====================
+    # 挨拶反応（ダッシュボード連携・リアルタイム反映）
     # =====================
     if message.guild:
-        guild_id_str = str(message.guild.id)
-        guild_greeting_enabled = greeting_settings.get(guild_id_str, True)
+            guild_id_str = str(message.guild.id)
+            current_greetings = load_greeting_settings()
+            guild_greeting_enabled = current_greetings.get(guild_id_str, True)
 
-        if guild_greeting_enabled:
-            for pat, text in PATTERNS.items():
-                if pat.search(content):
-                    await message.channel.send(
-                        f"{message.author.mention} {text}！{message.author.display_name}さん！"
-                    )
-                    break
+            # サーバーOFF または ユーザーOFF なら反応しない（両方ONのときのみ）
+            if guild_greeting_enabled and is_user_greeting_enabled(message.author.id):
+                for pat, text in PATTERNS.items():
+                    if pat.search(content):
+                        await message.channel.send(
+                            f"{message.author.mention} {text}！{message.author.display_name}さん！"
+                        )
+                        break
 
     # カウントゲーム
     if message.guild:
@@ -1381,43 +1396,36 @@ async def on_member_join(member: discord.Member):
 @bot.event
 async def on_member_remove(member: discord.Member):
     guild = member.guild
-    s     = get_guild_settings(guild.id)
-    now   = datetime.datetime.now(datetime.timezone.utc)
-    # kick か退室か判定
-    is_kick   = False
-    kick_exec = None
-    try:
-        if guild.me.guild_permissions.view_audit_log:
-            async for entry in guild.audit_logs(action=discord.AuditLogAction.kick, limit=5):
-                age = (now - entry.created_at.replace(tzinfo=datetime.timezone.utc)).total_seconds()
-                if entry.target.id == member.id and age < 10:
-                    is_kick   = True
-                    kick_exec = entry.user
-                    break
-    except Exception as e:
-        print(f"[audit kick] {e}")
-    # kick 監査ログ
-    if is_kick and s["audit_enabled"] and s["audit_kick"] and s["audit_channel"]:
-        audit_ch = guild.get_channel(int(s["audit_channel"]))
-        if audit_ch:
-            embed = discord.Embed(title="👢 キック", color=discord.Color.orange(),
-                                  timestamp=datetime.datetime.now(JST))
-            embed.add_field(name="対象",   value=f"{member} ({member.id})", inline=False)
-            embed.add_field(name="実行者", value=str(kick_exec) if kick_exec else "不明", inline=False)
-            await audit_ch.send(embed=embed)
-    # 退室通知
-    if s["leave_enabled"] and s["leave_channel"]:
-        ch = guild.get_channel(int(s["leave_channel"]))
-        if ch:
-            msg = (
-                (s["leave_message"] or "{user} さんが退出しました")
-                .replace("{user}", f"**{member.display_name}**")
-                .replace("{name}", member.display_name)
-            )
-            embed = discord.Embed(description=msg, color=discord.Color.red(),
-                                  timestamp=datetime.datetime.now(JST))
-            embed.set_thumbnail(url=member.display_avatar.url)
+    print(f"[leave] event: guild={guild.id} member={member} ({member.id})")
+    if member.id == bot.user.id or guild.me is None:
+        return
+
+    s   = get_guild_settings(guild.id)
+    print(f"[leave] leave_enabled={s['leave_enabled']} leave_channel={s['leave_channel']}")
+
+    async def safe_send(label, ch, embed):
+        if ch is None:
+            print(f"[{label}] チャンネルが見つかりません（ID違い／別DBの可能性）")
+            return
+        perms = ch.permissions_for(guild.me)
+        if not (perms.view_channel and perms.send_messages and perms.embed_links):
+            print(f"[{label}] #{ch.name} の権限不足 view={perms.view_channel} "
+                  f"send={perms.send_messages} embed={perms.embed_links}")
+            return
+        try:
             await ch.send(embed=embed)
+            print(f"[{label}] 送信OK #{ch.name}")
+        except Exception as e:
+            print(f"[{label}] 送信失敗: {e!r}")
+
+    if s["leave_enabled"] and s["leave_channel"]:
+        msg = ((s["leave_message"] or "{user} さんが退出しました")
+               .replace("{user}", f"**{member.display_name}**")
+               .replace("{name}", member.display_name))
+        embed = discord.Embed(description=msg, color=discord.Color.red(),
+                              timestamp=datetime.datetime.now(JST))
+        embed.set_thumbnail(url=member.display_avatar.url)
+        await safe_send("leave", guild.get_channel(int(s["leave_channel"])), embed)
 
 @bot.event
 async def on_message_edit(before: discord.Message, after: discord.Message):
@@ -1453,63 +1461,6 @@ async def on_message_delete(message: discord.Message):
     embed.set_author(name=str(message.author), icon_url=message.author.display_avatar.url)
     embed.add_field(name="チャンネル", value=message.channel.mention,              inline=False)
     embed.add_field(name="内容",       value=message.content[:500] or "（なし）",  inline=False)
-    await ch.send(embed=embed)
-
-@bot.event
-async def on_member_ban(guild: discord.Guild, user: discord.User):
-    s = get_guild_settings(guild.id)
-    if not (s["audit_enabled"] and s["audit_ban"] and s["audit_channel"]):
-        return
-    ch = guild.get_channel(int(s["audit_channel"]))
-    if not ch:
-        return
-    executor = None
-    try:
-        if guild.me.guild_permissions.view_audit_log:
-            async for entry in guild.audit_logs(action=discord.AuditLogAction.ban, limit=3):
-                if entry.target.id == user.id:
-                    executor = entry.user
-                    break
-    except Exception as e:
-        print(f"[audit ban] {e}")
-    embed = discord.Embed(title="🔨 BAN", color=discord.Color.dark_red(),
-                          timestamp=datetime.datetime.now(JST))
-    embed.add_field(name="対象",   value=f"{user} ({user.id})", inline=False)
-    embed.add_field(name="実行者", value=str(executor) if executor else "不明", inline=False)
-    await ch.send(embed=embed)
-
-@bot.event
-async def on_member_update(before: discord.Member, after: discord.Member):
-    guild = before.guild
-    s     = get_guild_settings(guild.id)
-    if not (s["audit_enabled"] and s["audit_timeout"] and s["audit_channel"]):
-        return
-    now     = datetime.datetime.now(datetime.timezone.utc)
-    was_out = before.timed_out_until is None
-    now_out = (after.timed_out_until is not None and
-               after.timed_out_until.replace(tzinfo=datetime.timezone.utc) > now)
-    if not (was_out and now_out):
-        return
-    ch = guild.get_channel(int(s["audit_channel"]))
-    if not ch:
-        return
-    executor = None
-    try:
-        if guild.me.guild_permissions.view_audit_log:
-            async for entry in guild.audit_logs(
-                action=discord.AuditLogAction.member_update, limit=3
-            ):
-                if entry.target.id == after.id:
-                    executor = entry.user
-                    break
-    except Exception as e:
-        print(f"[audit timeout] {e}")
-    embed = discord.Embed(title="⏰ タイムアウト", color=discord.Color.orange(),
-                          timestamp=datetime.datetime.now(JST))
-    embed.add_field(name="対象",     value=f"{after} ({after.id})", inline=False)
-    embed.add_field(name="解除時刻",
-                    value=f"<t:{int(after.timed_out_until.timestamp())}:F>", inline=False)
-    embed.add_field(name="実行者",   value=str(executor) if executor else "不明", inline=False)
     await ch.send(embed=embed)
 
 # =====================
@@ -3204,8 +3155,12 @@ class VerifyButton(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="<:check:1553534601962594355> 認証する", style=discord.ButtonStyle.success,
-                       custom_id="verify_button")
+    @discord.ui.button(
+        label="認証する",
+        emoji=discord.PartialEmoji(name="check", id=1553534601962594355),
+        style=discord.ButtonStyle.success,
+        custom_id="verify_button"
+    )
     async def verify(self, interaction: discord.Interaction,
                      button: discord.ui.Button):
         guild  = interaction.guild
@@ -5262,8 +5217,4 @@ def setup_hive(bot: commands.Bot):
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 KEITO_API_KEY    = os.environ.get("KEITO_API_KEY", "")      # APIキー
 KEITO_PROCESS_ID = os.environ.get("KEITO_PROCESS_ID", "")   # プロセスID
-
-TOKEN = os.environ.get("DISCORD_TOKEN")
-if not TOKEN:
-    raise RuntimeError("環境変数 DISCORD_TOKEN が設定されていません。ホスティング先の環境変数設定でBotトークンを登録してください。")
 bot.run(TOKEN)

@@ -1256,6 +1256,51 @@ async def gobi_get_webhook(channel) -> discord.Webhook:
     return hook or await channel.create_webhook(name="gobi-bot")
 
 
+def gobi_snippet(text: str) -> str:
+    """返信元の本文を、リンク文字にできる1行に整える"""
+    text = " ".join(l for l in text.split("\n") if not l.startswith("-# ↪"))
+    text = re.sub(r"<a?(:\w+:)\d+>", r"\1", text)
+    text = re.sub(r"https?://\S+", "(リンク)", text)
+    text = " ".join(re.sub(r"[\[\]`*|~@]", "", text).split())
+    return text[:40] + "…" if len(text) > 40 else text
+
+
+async def gobi_reply_line(message: discord.Message) -> str:
+    ref = message.reference
+    target = ref.resolved
+    if not isinstance(target, discord.Message):
+        try:
+            target = await message.channel.fetch_message(ref.message_id)
+        except discord.HTTPException:
+            return f"-# ↪ [元のメッセージ]({ref.jump_url})"
+    name = discord.utils.escape_markdown(target.author.display_name).replace("@", "")
+    body = gobi_snippet(target.clean_content) or "添付ファイルなど"
+    return f"-# ↪{name} [{body}]({ref.jump_url})"
+
+
+async def gobi_notify_reply(message: discord.Message):
+    """語尾なしの人が語尾メッセージに返信したら、本人に通知して5秒後に消す"""
+    ref = message.reference
+    if message.type != discord.MessageType.reply or not ref or not ref.message_id:
+        return
+    cursor.execute("SELECT user_id FROM gobi_sent WHERE message_id=?", (ref.message_id,))
+    sent = cursor.fetchone()
+    if not sent or sent["user_id"] == message.author.id:
+        return
+    cursor.execute("SELECT 1 FROM gobi WHERE guild_id=? AND user_id=?",
+                   (message.guild.id, message.author.id))
+    if cursor.fetchone():
+        return
+    try:
+        await message.reply(
+            f"<@{sent['user_id']}>",
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=True, replied_user=False),
+            delete_after=5)
+    except discord.HTTPException as e:
+        print(f"[語尾] 通知失敗: {e}")
+
+
 async def gobi_convert(message: discord.Message):
     if message.webhook_id or message.type not in (discord.MessageType.default, discord.MessageType.reply):
         return
@@ -1278,10 +1323,8 @@ async def gobi_convert(message: discord.Message):
     if content == message.content:
         return
     ref = message.reference
-    if ref and ref.message_id:
-        target = ref.resolved
-        who = f" {target.author.display_name}" if isinstance(target, discord.Message) else ""
-        content = f"-# ↪ [返信先]({ref.jump_url}){who}\n{content}"
+    if message.type == discord.MessageType.reply and ref and ref.message_id:
+        content = f"{await gobi_reply_line(message)}\n{content}"
     if len(content) > 2000 or any(a.size > message.guild.filesize_limit for a in message.attachments):
         return
 
@@ -1553,6 +1596,7 @@ async def on_message(message):
 
     # 語尾変換
     if message.guild:
+        await gobi_notify_reply(message)
         await gobi_convert(message)
 
     # XP付与
